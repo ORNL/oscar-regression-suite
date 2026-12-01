@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
 import {resolve} from "node:path";
 import test from "node:test";
 import {loadLaneConfigOracle, REQUIRED_OPERATIONAL_VIEW_KEYS} from "../src/lane-config.js";
@@ -19,12 +20,15 @@ import {
   INCIDENT_REPORT_FORMATS,
   isAlarmGridHydrationSettled,
   isBenignViewerConsoleError,
+  isEventTableTransitionSettled,
+  isTransientRowSelectionError,
   MAX_BULK_ADJUDICATION_ROWS,
   normalizeEnduranceVehicleId,
   parseUiEnduranceCliArgs,
   resolveEffectiveEnduranceVehicleId,
   SECONDARY_INSPECTION_STATUSES,
   selectAdjudicationCandidates,
+  shouldEnableNewestFirstFallback,
   shouldPurgePriorScopedNotification,
   UI_ENDURANCE_WORKFLOWS,
   type AlarmEventSummary,
@@ -607,4 +611,221 @@ test("assessPageZeroReturnCutoffPreservation verifies cutoff advancement and new
   assert.equal(stale.passed, false);
   assert.equal(stale.cutoffAdvanced, false);
   assert.equal(stale.arrivalVisibleOnPageZero, false);
+});
+
+test("isEventTableTransitionSettled blocks premature reads while Page 1 -> Page 0 fetch is in flight and allows prefetch cache hits", () => {
+  // Synchronously after clicking Previous Page: pagination text already shows 1–15 of 133,
+  // but React has not yet committed new rows or finished fetchPage(0) -> must NOT settle.
+  assert.equal(
+    isEventTableTransitionSettled({
+      displayedRowsText: "1–15 of 133",
+      expectedDisplayedRows: /^1[–-]/,
+      seenObsRequests: 0,
+      inFlightObsRequests: 0,
+      lastObsEventMs: 1_000,
+      actionCompletedAtMs: 1_000,
+      nowMs: 1_050,
+      gridLoadingIndicators: 0,
+      rowsChanged: false,
+    }),
+    false,
+  );
+
+  // fetchPage(0) is in flight or loading overlay is visible -> must NOT settle.
+  assert.equal(
+    isEventTableTransitionSettled({
+      displayedRowsText: "1–15 of 133",
+      expectedDisplayedRows: /^1[–-]/,
+      seenObsRequests: 1,
+      inFlightObsRequests: 1,
+      lastObsEventMs: 1_100,
+      actionCompletedAtMs: 1_000,
+      nowMs: 1_900,
+      gridLoadingIndicators: 1,
+      rowsChanged: false,
+    }),
+    false,
+  );
+
+  // fetchPage(0) just completed, quiet window (< 350ms) not yet elapsed -> must NOT settle.
+  assert.equal(
+    isEventTableTransitionSettled({
+      displayedRowsText: "1–15 of 133",
+      expectedDisplayedRows: /^1[–-]/,
+      seenObsRequests: 1,
+      inFlightObsRequests: 0,
+      lastObsEventMs: 1_400,
+      actionCompletedAtMs: 1_000,
+      nowMs: 1_650,
+      gridLoadingIndicators: 0,
+      rowsChanged: true,
+    }),
+    false,
+  );
+
+  // fetchPage(0) completed, zero overlays/spinners, quiet window >= 350ms -> settled.
+  assert.equal(
+    isEventTableTransitionSettled({
+      displayedRowsText: "1–15 of 133",
+      expectedDisplayedRows: /^1[–-]/,
+      seenObsRequests: 1,
+      inFlightObsRequests: 0,
+      lastObsEventMs: 1_400,
+      actionCompletedAtMs: 1_000,
+      nowMs: 1_800,
+      gridLoadingIndicators: 0,
+      rowsChanged: true,
+    }),
+    true,
+  );
+
+  // PrefetchNextPage memory hit on Page 0 -> Page 1: zero network requests, rows changed, >= 250ms -> settled.
+  assert.equal(
+    isEventTableTransitionSettled({
+      displayedRowsText: "16–30 of 133",
+      expectedDisplayedRows: /^16[–-]/,
+      seenObsRequests: 0,
+      inFlightObsRequests: 0,
+      lastObsEventMs: 1_000,
+      actionCompletedAtMs: 1_000,
+      nowMs: 1_300,
+      gridLoadingIndicators: 0,
+      rowsChanged: true,
+    }),
+    true,
+  );
+
+  // Wrong pagination text never settles even when idle.
+  assert.equal(
+    isEventTableTransitionSettled({
+      displayedRowsText: "16–30 of 133",
+      expectedDisplayedRows: /^1[–-]/,
+      seenObsRequests: 1,
+      inFlightObsRequests: 0,
+      lastObsEventMs: 1_000,
+      actionCompletedAtMs: 1_000,
+      nowMs: 2_500,
+      gridLoadingIndicators: 0,
+      rowsChanged: true,
+    }),
+    false,
+  );
+});
+
+test("shouldEnableNewestFirstFallback triggers only when reserved-lane rows crowd Page 0 while later pages exist", () => {
+  const fifteenLane50 = Array.from({length: 15}, (_, idx) => makeRow("Lane50", String(idx + 1), "Neutron"));
+  const fourteenLane50OneLane48 = [...fifteenLane50.slice(0, 14), makeRow("Lane48", "901", "Gamma")];
+  const twoNonReserved = [
+    makeRow("Lane47", "896", "Gamma"),
+    makeRow("Lane46", "834", "Gamma"),
+    ...fifteenLane50.slice(0, 13),
+  ];
+
+  // Page 0 completely filled by reserved Lane50 while totalRowCount=185 > 15 -> toggle Newest first.
+  assert.equal(
+    shouldEnableNewestFirstFallback({
+      rows: fifteenLane50,
+      reservedLaneLabel: "Lane50",
+      requiredCount: 2,
+      totalRowCount: 185,
+      newestFirstActive: false,
+    }),
+    true,
+  );
+
+  // Only 1 non-reserved row on Page 0 when bulk needs 2 -> toggle Newest first.
+  assert.equal(
+    shouldEnableNewestFirstFallback({
+      rows: fourteenLane50OneLane48,
+      reservedLaneLabel: "Lane50",
+      requiredCount: 2,
+      totalRowCount: 133,
+      newestFirstActive: false,
+    }),
+    true,
+  );
+
+  // Already have >= 2 non-reserved rows on Page 0 -> stay in default priority sort.
+  assert.equal(
+    shouldEnableNewestFirstFallback({
+      rows: twoNonReserved,
+      reservedLaneLabel: "Lane50",
+      requiredCount: 2,
+      totalRowCount: 185,
+      newestFirstActive: false,
+    }),
+    false,
+  );
+
+  // Already in Newest first mode -> do not toggle back off.
+  assert.equal(
+    shouldEnableNewestFirstFallback({
+      rows: fifteenLane50,
+      reservedLaneLabel: "Lane50",
+      requiredCount: 2,
+      totalRowCount: 185,
+      newestFirstActive: true,
+    }),
+    false,
+  );
+
+  // No later pages beyond Page 0 (totalRowCount === 15) -> toggling cannot surface more rows.
+  assert.equal(
+    shouldEnableNewestFirstFallback({
+      rows: fifteenLane50,
+      reservedLaneLabel: "Lane50",
+      requiredCount: 2,
+      totalRowCount: 15,
+      newestFirstActive: false,
+    }),
+    false,
+  );
+});
+
+test("isTransientRowSelectionError recognizes DataGrid detachment, overlay interception, and row-id timeout errors", () => {
+  assert.equal(
+    isTransientRowSelectionError("TimeoutError: locator.check: element was detached from the DOM, retrying"),
+    true,
+  );
+  assert.equal(
+    isTransientRowSelectionError("<div class=\"MuiDataGrid-overlay\"> intercepts pointer events"),
+    true,
+  );
+  assert.equal(
+    isTransientRowSelectionError("waiting for element to be visible, enabled and stable\n- element is not stable"),
+    true,
+  );
+  assert.equal(
+    isTransientRowSelectionError(
+      "TimeoutError: locator.check: Timeout 10000ms exceeded.\nwaiting for locator('.MuiDataGrid-row[data-id=\"Local Node\\u001f0jhaspo\"]')",
+    ),
+    true,
+  );
+  assert.equal(
+    isTransientRowSelectionError("Bulk Adjudicate 2 button should start disabled before selecting code"),
+    false,
+  );
+});
+
+test("full regression adjudication scenario exercises Dashboard bounded 2-row bulk adjudication with settled pagination and alarm-media tracking", () => {
+  const scenarios = readFileSync(resolve("src/scenarios.ts"), "utf8");
+  const adjStart = scenarios.indexOf("private async adjudicationAndAlarmTransfer");
+  const bulkStart = scenarios.indexOf("private async verifyBoundedBulkAdjudicationOnDashboard", adjStart);
+  const nextMethod = scenarios.indexOf("private async emlAutoAdjudication", bulkStart);
+  assert.ok(adjStart > 0 && bulkStart > adjStart && nextMethod > bulkStart);
+
+  const adjBody = scenarios.slice(adjStart, bulkStart);
+  assert.match(adjBody, /await this\.verifyBoundedBulkAdjudicationOnDashboard\(page, readObservationAdjudicatedIds\)/);
+
+  const bulkBody = scenarios.slice(bulkStart, nextMethod);
+  assert.match(bulkBody, /triggerAlarm\("gamma", "adjudication"\)/);
+  assert.match(bulkBody, /captureAlarmMedia\(page, eventId, "gamma"/);
+  assert.match(bulkBody, /isEventTableTransitionSettled/);
+  assert.match(bulkBody, /toolbar-sort-time-only/);
+  assert.match(bulkBody, /Adjudicate 2 selected/);
+  assert.match(bulkBody, /clear selection/i);
+  assert.match(bulkBody, /This will adjudicate the 2 individually selected events\./);
+  assert.match(bulkBody, /2 succeeded; 0 failed\./);
+  assert.match(bulkBody, /assessPageZeroRefillAfterAdjudication/);
+  assert.match(bulkBody, /state\.ids\.includes\("code:9"\)/);
 });
